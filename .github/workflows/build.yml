@@ -22,12 +22,34 @@ jobs:
           wget -O gh.deb https://github.com/cli/cli/releases/download/v2.89.0/gh_2.89.0_linux_amd64.deb
           dpkg -i gh.deb
 
+      - name: Select release CLI
+        shell: bash
+        run: |
+          release_cli=gh
+          if [[ "${GITEA_ACTIONS:-}" == "true" ]]; then
+            curl -fsSL https://gitea.com/gitea/cli/raw/branch/main/scripts/install.sh | sh
+            release_cli=gt
+          fi
+
+          command -v "$release_cli" > /dev/null
+          printf 'RELEASE_CLI=%s\n' "$release_cli" >> "$GITHUB_ENV"
+
       - name: Get the last release version
         id: get_release_version
         env:
           GH_TOKEN: ${{ github.token }}
+          GITEA_TOKEN: ${{ github.token }}
+          GITEA_CLI_HOST: ${{ github.server_url }}
+          GITEA_CLI_REPO: ${{ github.repository }}
         run: |
-          last_release=$(gh release list --json tagName,isLatest --jq ".[] | select(.isLatest)|.tagName")
+          if [[ "${GITEA_ACTIONS:-}" == "true" ]]; then
+            # Gitea Actions
+            last_release=$("$RELEASE_CLI" release view --json tag --jq '.tag')
+          else
+            # GitHub Actions
+            last_release=$("$RELEASE_CLI" release list --json tagName,isLatest --jq ".[] | select(.isLatest)|.tagName")
+          fi
+
           echo "release_version=$last_release" >> $GITHUB_OUTPUT
 
       - name: Get APK version
@@ -64,6 +86,18 @@ jobs:
           wget -O gh.deb https://github.com/cli/cli/releases/download/v2.89.0/gh_2.89.0_linux_amd64.deb
           dpkg -i gh.deb
 
+      - name: Select release CLI
+        shell: bash
+        run: |
+          release_cli=gh
+          if [[ "${GITEA_ACTIONS:-}" == "true" ]]; then
+            curl -fsSL https://gitea.com/gitea/cli/raw/branch/main/scripts/install.sh | sh
+            release_cli=gt
+          fi
+
+          command -v "$release_cli" > /dev/null
+          printf 'RELEASE_CLI=%s\n' "$release_cli" >> "$GITHUB_ENV"
+
       - name: Install Python
         if: ${{ env.act }}
         uses: actions/setup-python@v5
@@ -91,6 +125,39 @@ jobs:
         if: ${{ env.act }}
         run: sdkmanager "build-tools;35.0.0"
 
+      - name: Use Ubuntu country mirror
+        shell: bash
+        run: |
+          . /etc/os-release
+          if [[ "$ID" != "ubuntu" ]]; then
+            echo "Skipping Ubuntu mirror selection on $ID."
+            exit 0
+          fi
+
+          country_code="$(curl -fsSL --connect-timeout 5 --max-time 10 https://ipinfo.io/country || true)"
+          country_code="${country_code,,}"
+          if [[ ! "$country_code" =~ ^[a-z]{2}$ ]]; then
+            echo "Country lookup failed; keeping the existing mirrors."
+            exit 0
+          fi
+
+          mirror="http://${country_code}.archive.ubuntu.com/ubuntu"
+          suite="${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"
+          if [[ -z "$suite" ]] || ! curl -fsSL --connect-timeout 5 --max-time 15 \
+            -o /dev/null "$mirror/dists/$suite/InRelease"; then
+            echo "Country mirror unavailable for this Ubuntu release; keeping the existing mirrors."
+            exit 0
+          fi
+
+          echo "Using Ubuntu country mirror: $mirror/"
+          # Preserve security.ubuntu.com and custom repositories.
+          for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            if [[ -f "$source" ]]; then
+              sudo sed -i -E \
+                "s#https?://([[:alnum:]-]+\.)?archive\.ubuntu\.com/ubuntu/?#${mirror}/#g" "$source"
+            fi
+          done
+
       - name: Install Dependenices
         run: |
           sudo apt update
@@ -114,7 +181,10 @@ jobs:
         env:
           APK_VERSION: ${{ needs.check_apk_version.outputs.apk_version }}
           GH_TOKEN: ${{ github.token }}
+          GITEA_TOKEN: ${{ github.token }}
+          GITEA_CLI_HOST: ${{ github.server_url }}
+          GITEA_CLI_REPO: ${{ github.repository }}
         run: |
           program_version="v1.3.0"
           new_version="${program_version}-game-v${APK_VERSION}"
-          gh release create $new_version dist/*.apk
+          "$RELEASE_CLI" release create "$new_version" dist/*.apk --target "$(git rev-parse HEAD)"
