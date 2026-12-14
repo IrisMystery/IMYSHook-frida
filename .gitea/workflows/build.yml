@@ -1,0 +1,138 @@
+name: Build normal and proxy APKs
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 7 * * *'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      complete: ${{ steps.check.outputs.complete }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check the DMM version and both release assets
+        id: check
+        shell: bash
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(curl -fsSL --retry 3 https://api.store.games.dmm.com/freeapp/678372 |
+            jq -er '.free_appinfo.app_version_name')
+          bash .gitea/release.sh check "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.complete == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      APK_VERSION: ${{ needs.check.outputs.version }}
+      ANDROID_BUILD_TOOLS_VERSION: '35.0.0'
+    steps:
+      - name: Check out normal version
+        uses: actions/checkout@v4
+        with:
+          path: normal
+          persist-credentials: false
+
+      - name: Check out proxy version
+        uses: actions/checkout@v4
+        with:
+          ref: proxy
+          path: proxy
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.13.0'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: android-actions/setup-android@v4
+
+      - name: Install Android build tools and Apktool
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "build-tools;$ANDROID_BUILD_TOOLS_VERSION"
+          echo "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION" >> "$GITHUB_PATH"
+
+          mkdir -p bin
+          curl -fsSL --retry 3 -o bin/apktool.jar \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.12.1/apktool_2.12.1.jar
+          echo '66cf4524a4a45a7f56567d08b2c9b6ec237bcdd78cee69fd4a59c8a0243aeafa  bin/apktool.jar' | sha256sum -c -
+          printf '%s\n' '#!/bin/sh' 'exec java -jar "$(dirname "$0")/apktool.jar" "$@"' > bin/apktool
+          chmod +x bin/apktool
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare the shared APK and font
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apk dist normal/res proxy/res proxy/dist
+          curl -fsSL --retry 3 -A 'Dalvik/2.1.0 (Linux; U; Android 9; SM-G988N Build/NRD90M)' \
+            -o "apk/$APK_VERSION.apk" \
+            "https://dl-app.games.dmm.com/android/jp.co.dmm.dmmgames.imys_r?stamp=$(date +%s)"
+          aapt dump badging "apk/$APK_VERSION.apk" > apk/badging.txt
+          grep -F "package: name='jp.co.dmm.dmmgames.imys_r'" apk/badging.txt | grep -F "versionName='$APK_VERSION'"
+          cp "apk/$APK_VERSION.apk" normal/imys_r.apk
+
+          curl -fsSL --retry 3 -o normal/res/notosanscjktc \
+            https://github.com/IrisMystery/IMYSHook-frida/releases/download/v0.9.0/notosanscjktc
+          cp normal/res/notosanscjktc proxy/res/
+
+      - name: Install branch dependencies and gadgets
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -r normal/requirements.txt -r proxy/requirements.txt
+          for branch in normal proxy; do
+            (cd "$branch" && npm pkg set allowScripts.frida=true --json && npm install --no-audit --no-fund)
+          done
+
+          curl -fsSL --retry 3 https://github.com/frida/frida/releases/download/17.2.14/frida-gadget-17.2.14-android-arm64.so.xz |
+            xz -dc > normal/frida/gadget-android-arm64.so
+          curl -fsSL --retry 3 https://github.com/c0re100/Florida/releases/download/17.6.2/florida-gadget-17.6.2-android-arm64.so.gz |
+            gzip -dc > proxy/frida/gadget-android-arm64.so
+
+      - name: Build and verify normal APK
+        working-directory: normal
+        shell: bash
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+        run: |
+          set -euo pipefail
+          python build.py
+          apksigner verify dist/imys_r.apk
+          mv dist/imys_r.apk "../dist/imys_dmm_${APK_VERSION}.apk"
+
+      - name: Build and verify proxy APK
+        working-directory: proxy
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp ../normal/imys.keystore imys.keystore
+          python build.py "../apk/$APK_VERSION.apk"
+          apksigner verify "../dist/imys_dmm_${APK_VERSION}_no_vpn.apk"
+
+      - name: Publish both APKs to the same Gitea release
+        shell: bash
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+        run: bash normal/.gitea/release.sh publish "$APK_VERSION"
