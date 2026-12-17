@@ -24,7 +24,12 @@ jobs:
         run: |
           set -euo pipefail
           version=$(curl -fsSL --retry 3 https://api.store.games.dmm.com/freeapp/678372 |
-            jq -er '.free_appinfo.app_version_name')
+            jq -er '.free_appinfo.app_version_name // ""')
+          if [[ -z "$version" || "$version" == "null" ]]; then
+            echo "DMM returned no APK version. Skipping build and release."
+            exit 0
+          fi
+
           bash .gitea/release.sh check "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
